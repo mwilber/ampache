@@ -345,6 +345,23 @@ CREATE TABLE IF NOT EXISTS `catalog_local` (
 -- --------------------------------------------------------
 
 --
+-- Table structure for table `catalog_dropbox_file`
+--
+
+DROP TABLE IF EXISTS `catalog_dropbox_file`;
+CREATE TABLE IF NOT EXISTS `catalog_dropbox_file` (
+  `song_id` int(11) UNSIGNED NOT NULL,
+  `catalog_id` int(11) NOT NULL,
+  `content_hash` char(64) NOT NULL,
+  `server_modified` varchar(32) DEFAULT NULL,
+  `size` int(11) UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (`song_id`),
+  KEY `catalog_id` (`catalog_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- --------------------------------------------------------
+
+--
 -- Table structure for table `catalog_map`
 --
 
@@ -1493,7 +1510,7 @@ CREATE TABLE IF NOT EXISTS `update_info` (
 --
 
 INSERT INTO `update_info` (`key`, `value`) VALUES
-('db_version', '794004'),
+('db_version', '794005'),
 ('Plugin_Last.FM', '000005'),
 ('Plugin_Home Dashboard', '2');
 

@@ -31,5 +31,7 @@ Ui::show_box_top(T_('Verify Catalog'), 'box box_verify_catalog');
 printf(T_('Updating the %s Catalog'), "<strong>[ $this->name ]</strong>");
 echo "<br />\n\n";
 echo T_('Verified') . ': <span id="verify_count_' . $this->id . '"></span><br />';
-echo T_('Reading') . ': <span id="verify_dir_' . $this->id . '"></span>';
+echo T_('Reading') . ': <span id="verify_dir_' . $this->id . '"></span><br />';
+echo T_('Skipped') . ': <span id="verify_skipped_' . $this->id . '">0</span><br />';
+echo T_('Errors') . ': <span id="verify_errors_' . $this->id . '">0</span>';
 Ui::show_box_bottom();

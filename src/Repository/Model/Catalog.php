@@ -3928,6 +3928,14 @@ abstract class Catalog extends database_object
         }
 
         $dead_total = $this->clean_catalog_proc($interactor);
+        if (!empty($GLOBALS['ampache_sse_continue_url']) || !empty($GLOBALS['ampache_web_continue'])) {
+            Ui::update_text(
+                T_('Catalog Clean Paused'),
+                T_('Progress was saved. The clean will continue automatically.')
+            );
+
+            return $dead_total;
+        }
         if ($dead_total > 0) {
             self::clean_empty_albums();
             self::clean_duplicate_artists();
@@ -3971,6 +3979,15 @@ abstract class Catalog extends database_object
         $verified = $this->verify_catalog_proc();
 
         debug_event(self::class, 'verify finished, ' . $verified . ' updated', 4);
+
+        if (!empty($GLOBALS['ampache_sse_continue_url']) || !empty($GLOBALS['ampache_web_continue'])) {
+            Ui::update_text(
+                T_('Catalog Verify Paused'),
+                T_('Progress was saved. The verify will continue automatically.')
+            );
+
+            return true;
+        }
 
         if (!defined('SSE_OUTPUT') && !defined('CLI') && !defined('API')) {
             Ui::show_box_top();
@@ -4431,6 +4448,8 @@ abstract class Catalog extends database_object
         }
 
         $catalog = null;
+        unset($GLOBALS['ampache_sse_continue_url'], $GLOBALS['ampache_web_continue']);
+        $GLOBALS['ampache_catalog_action'] = $action;
 
         switch ($action) {
             case 'add_to_all_catalogs':

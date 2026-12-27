@@ -27,6 +27,7 @@ namespace Ampache\Module\Catalog\Update;
 
 use Ahc\Cli\IO\Interactor;
 use Ampache\Config\AmpConfig;
+use Ampache\Module\Catalog\DropboxCatalogSync;
 use Ampache\Module\Catalog\GarbageCollector\CatalogGarbageCollectorInterface;
 use Ampache\Module\System\Core;
 use Ampache\Module\System\Dba;
@@ -101,7 +102,11 @@ final class UpdateCatalog extends AbstractCatalogUpdater implements UpdateCatalo
                 sprintf(T_('Reading Catalog: "%s"'), $catalog->name),
                 true
             );
-            if (isset($catalog->path) && !Core::is_readable($catalog->path)) {
+            if (
+                DropboxCatalogSync::catalogUsesLocalPath($catalog->get_type()) &&
+                isset($catalog->path) &&
+                !Core::is_readable($catalog->path)
+            ) {
                 $interactor->error(
                     T_('Catalog root unreadable, stopping check'),
                     true

@@ -52,9 +52,9 @@ use Throwable;
  */
 class Catalog_dropbox extends Catalog
 {
-    private const DROPBOX_CONNECT_TIMEOUT = 15;
-    private const DROPBOX_REQUEST_TIMEOUT = 30;
-    private const DROPBOX_TAG_READ_TIMEOUT = 30;
+    private const DROPBOX_CONNECT_TIMEOUT      = 15;
+    private const DROPBOX_REQUEST_TIMEOUT      = 30;
+    private const DROPBOX_TAG_READ_TIMEOUT     = 30;
     private const DROPBOX_REFRESH_TOKEN_PREFIX = 'refresh:';
 
     private string $version     = '000002';
@@ -151,6 +151,7 @@ class Catalog_dropbox extends Catalog
 
         $sql = "CREATE TABLE `catalog_dropbox` (`id` INT(11) UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, `apikey` VARCHAR(255) COLLATE $collation NOT NULL, `secret` VARCHAR(255) COLLATE $collation NOT NULL, `path` VARCHAR(255) COLLATE $collation NOT NULL, `authtoken` VARCHAR(2048) COLLATE $collation NOT NULL, `getchunk` TINYINT(1) NOT NULL, `catalog_id` INT(11) NOT NULL) ENGINE = $engine DEFAULT CHARSET=$charset COLLATE=$collation";
         Dba::query($sql);
+        $this->ensureFileIndexTable();
 
         return true;
     }
@@ -210,6 +211,7 @@ class Catalog_dropbox extends Catalog
             foreach ($info as $key => $value) {
                 $this->$key = $value;
             }
+            $this->catalog_id = (int)$catalog_id;
         }
     }
 
@@ -300,7 +302,9 @@ class Catalog_dropbox extends Catalog
         //}
 
         if (!defined('SSE_OUTPUT') && !defined('CLI') && !defined('API')) {
-            Ui::show_box_top(T_('Running Dropbox Remote Update') . '. . .');
+            require Ui::find_template('show_adds_catalog.inc.php');
+            ob_flush();
+            flush();
         }
         $songsadded = $this->update_remote_catalog();
         if (!defined('SSE_OUTPUT') && !defined('CLI') && !defined('API')) {
@@ -320,7 +324,13 @@ class Catalog_dropbox extends Catalog
     {
         $dropbox     = $this->createDropbox();
         $this->count = 0;
+        $this->ensureFileIndexTable();
         $songsadded  = $this->add_files($dropbox, $this->path);
+        if (!empty($GLOBALS['ampache_sse_continue_url']) || !empty($GLOBALS['ampache_web_continue'])) {
+            Ui::update_text('', T_('Catalog add paused to avoid a web timeout; continuing automatically.'));
+
+            return $songsadded;
+        }
         /* Update the Catalog last_add */
         $this->update_last_add();
 
@@ -339,16 +349,48 @@ class Catalog_dropbox extends Catalog
         debug_event('dropbox.catalog', "List contents for " . $path, 5);
         $listFolderContents = $dropbox->listFolder($path, ['recursive' => true]);
         $songsadded         = 0;
+        $started            = time();
+        $scanned            = 0;
+        $skipped            = 0;
+        $errors             = 0;
+        $this->reportProgress('add', 0, 0, T_('Listing Dropbox files'), 0, 0, true);
 
-        // Fetch items on the first page
-        $items = $listFolderContents->getItems();
-        foreach ($items as $item) {
-            if ($item instanceof ModelInterface && $item->getDataProperty('.tag') == "file") {
-                $subpath = $item->getDataProperty('path_display');
-                if (is_string($subpath) && $this->add_file($dropbox, $subpath)) {
-                    $songsadded++;
+        $processItems = function ($items) use ($dropbox, &$songsadded, &$scanned, &$skipped, &$errors, $started): bool {
+            foreach ($items as $item) {
+                if ($item instanceof ModelInterface && $item->getDataProperty('.tag') == "file") {
+                    $subpath = $item->getDataProperty('path_display');
+                    if (!is_string($subpath)) {
+                        continue;
+                    }
+                    $scanned++;
+                    try {
+                        if ($this->check_remote_file($subpath)) {
+                            $skipped++;
+                        } elseif ($this->add_file($dropbox, $subpath)) {
+                            $songsadded++;
+                        } else {
+                            $skipped++;
+                        }
+                    } catch (Throwable $error) {
+                        $errors++;
+                        debug_event('dropbox.catalog', 'add failed for ' . $subpath . ': ' . $error->getMessage(), 3);
+                    }
+                    $this->reportProgress('add', $scanned, 0, $subpath, $skipped, $errors);
+                    if ($this->shouldPauseWebRun($started)) {
+                        $this->requestWebContinue('add_to_catalog');
+
+                        return false;
+                    }
                 }
             }
+
+            return true;
+        };
+
+        if (!$processItems($listFolderContents->getItems())) {
+            $this->reportProgress('add', $scanned, 0, T_('Paused'), $skipped, $errors, true);
+
+            return $songsadded;
         }
 
         // Dropbox lists items in pages so you need to set your current
@@ -357,19 +399,17 @@ class Catalog_dropbox extends Catalog
             do {
                 $cursor             = $listFolderContents->getCursor();
                 $listFolderContinue = $dropbox->listFolderContinue($cursor);
-                $remainingItems     = $listFolderContinue->getItems();
-                foreach ($remainingItems as $item) {
-                    if ($item instanceof ModelInterface && $item->getDataProperty('.tag') == "file") {
-                        $subpath = $item->getDataProperty('path_display');
-                        if (is_string($subpath) && $this->add_file($dropbox, $subpath)) {
-                            $songsadded++;
-                        }
-                    }
+                if (!$processItems($listFolderContinue->getItems())) {
+                    $this->reportProgress('add', $scanned, 0, T_('Paused'), $skipped, $errors, true);
+
+                    return $songsadded;
                 }
 
                 $listFolderContents = $listFolderContinue;
             } while ($listFolderContinue->hasMoreItems() === true);
         }
+
+        $this->reportProgress('add', $scanned, $scanned, T_('Finished'), $skipped, $errors, true);
 
         return $songsadded;
     }
@@ -432,12 +472,14 @@ class Catalog_dropbox extends Catalog
             return false;
         }
 
-        $meta    = $dropbox->getMetadata($path);
-        $outfile = Core::get_tmp_dir() . DIRECTORY_SEPARATOR . $meta->getName();
+        $meta     = $dropbox->getMetadata($path);
+        $outfile  = $this->tempFilePath($path, (string) $meta->getName());
+        $fileSize = (int) $meta->getDataProperty('size');
+        $readSize = ((int) $this->getchunk === 1) ? DropboxCatalogSync::TAG_READ_BYTES : -1;
 
         try {
             // Download File
-            if (!$this->download($dropbox, $path, -1, $outfile)) {
+            if (!$this->download($dropbox, $path, $readSize, $outfile)) {
                 debug_event('dropbox.catalog', 'failed to download file: ' . $path, 3);
 
                 return false;
@@ -451,6 +493,7 @@ class Catalog_dropbox extends Catalog
                 (string) $this->sort_pattern,
                 (string) $this->rename_pattern
             );
+            $vainfo->forceSize($fileSize);
             $this->runWithFileTimeout(
                 $path,
                 static function () use ($vainfo): void {
@@ -460,6 +503,22 @@ class Catalog_dropbox extends Catalog
 
             $key     = VaInfo::get_tag_type($vainfo->tags);
             $results = VaInfo::clean_tag_info($vainfo->tags, $key, $outfile);
+            if ($readSize > 0 && $fileSize > $readSize && (empty($results['artist']) || empty($results['album']))) {
+                if ($this->download($dropbox, $path, -1, $outfile)) {
+                    $vainfo = $this->getUtilityFactory()->createVaInfo(
+                        $outfile,
+                        $this->get_gather_types('music'),
+                        '',
+                        '',
+                        (string) $this->sort_pattern,
+                        (string) $this->rename_pattern
+                    );
+                    $vainfo->forceSize($fileSize);
+                    $vainfo->gather_tags();
+                    $key     = VaInfo::get_tag_type($vainfo->tags);
+                    $results = VaInfo::clean_tag_info($vainfo->tags, $key, $outfile);
+                }
+            }
             // Set the remote path
             $results['file']    = $path;
             $results['catalog'] = $this->id;
@@ -470,7 +529,11 @@ class Catalog_dropbox extends Catalog
                 $results['file'] = $path;
                 $song_id         = Song::insert($results);
                 if ($song_id) {
+                    $this->storeFileIndex((int) $song_id, $meta);
                     try {
+                        if ($readSize > 0) {
+                            $this->download($dropbox, $path, -1, $outfile);
+                        }
                         $sql = "UPDATE `song` SET `file` = ? WHERE `id` = ?";
                         Dba::write($sql, [$outfile, $song_id]);
                         parent::gather_art([$song_id]);
@@ -516,10 +579,10 @@ class Catalog_dropbox extends Catalog
         /* Create the vainfo object and get info */
         $readfile = true;
         $meta     = $dropbox->getMetadata($path);
-        $outfile  = Core::get_tmp_dir() . DIRECTORY_SEPARATOR . $meta->getName();
+        $outfile  = $this->tempFilePath($path, (string) $meta->getName());
 
         // Download File
-        $res = $this->download($dropbox, $path, 40960, $outfile);
+        $res = $this->download($dropbox, $path, DropboxCatalogSync::TAG_READ_BYTES, $outfile);
 
         if ($res) {
             $gtypes = $this->get_gather_types('video');
@@ -533,6 +596,7 @@ class Catalog_dropbox extends Catalog
                 (string) $this->rename_pattern,
                 $readfile
             );
+            $vainfo->forceSize((int) $meta->getDataProperty('size'));
             $vainfo->gather_tags();
 
             $tag_name           = VaInfo::get_tag_type($vainfo->tags, 'metadata_order_video');
@@ -554,10 +618,16 @@ class Catalog_dropbox extends Catalog
             $results['file'] = $path;
             $sql             = "UPDATE `video` SET `file` = ? WHERE `id` = ?";
             Dba::write($sql, [$results['file'], $video_id]);
+            if (is_file($outfile)) {
+                unlink($outfile);
+            }
 
             return $video_id;
         }
         debug_event('dropbox.catalog', 'failed to download file', 5);
+        if (is_file($outfile)) {
+            unlink($outfile);
+        }
 
         return 0;
     }
@@ -572,6 +642,12 @@ class Catalog_dropbox extends Catalog
             throw new DropboxClientException("Path cannot be null.");
         }
 
+        // Partial reads must use HTTP Range. The SDK sink writes the full body,
+        // so a maxlen argument alone still downloaded every file in full.
+        if ($maxlen !== null && $maxlen > 0 && is_string($dropboxFile) && $dropboxFile !== '') {
+            return $this->downloadPartial($path, $maxlen, $dropboxFile);
+        }
+
         // Make Dropbox File if target is specified
         $dropboxFile = ($dropboxFile)
             ? $dropbox->makeDropboxFile($dropboxFile, $maxlen, null, DropboxFile::MODE_WRITE)
@@ -580,7 +656,8 @@ class Catalog_dropbox extends Catalog
         // Download File
         try {
             $response = $dropbox->postToContent('/files/download', ['path' => $path], null, $dropboxFile);
-            if ($response->getHttpStatusCode() == 200) {
+            $status   = $response->getHttpStatusCode();
+            if ($status == 200 || $status == 206) {
                 return true;
             }
         } catch (Exception $error) {
@@ -596,26 +673,81 @@ class Catalog_dropbox extends Catalog
     public function verify_catalog_proc(?int $limit = 0, ?Interactor $interactor = null): int
     {
         set_time_limit(0);
+        $this->ensureFileIndexTable();
 
         $date           = time();
         $updated        = 0;
+        $processed      = 0;
+        $skipped        = 0;
+        $errors         = 0;
+        $started        = time();
         $utilityFactory = $this->getUtilityFactory();
         $dropbox        = $this->createDropbox();
+        $limit          = (int) $limit;
         try {
-            $sql        = 'SELECT `id`, `file`, `title` FROM `song` WHERE `catalog` = ?';
-            $db_results = Dba::read($sql, [$this->id]);
+            $count_sql   = 'SELECT COUNT(`id`) AS `total` FROM `song` WHERE `catalog` = ?';
+            $count_res   = Dba::read($count_sql, [$this->id]);
+            $count_row   = Dba::fetch_assoc($count_res);
+            $total       = (int) ($count_row['total'] ?? 0);
+            $sql         = 'SELECT `id`, `file`, `title`, `size` FROM `song` WHERE `catalog` = ? ORDER BY `id`';
+            $db_results  = Dba::read($sql, [$this->id]);
+            $this->reportProgress('verify', 0, $total, T_('Starting verify'), 0, 0, true);
+            $interactor?->info(sprintf(T_('File count: %d'), $total), true);
+
             while ($row = Dba::fetch_assoc($db_results)) {
-                debug_event('dropbox.catalog', 'Starting verify on ' . $row['file'] . ' (' . $row['id'] . ')', 5);
-                $path     = $row['file'];
-                $filesize = 40960;
-                $meta     = $dropbox->getMetadata($path);
-                $outfile  = Core::get_tmp_dir() . DIRECTORY_SEPARATOR . $meta->getName();
+                if ($limit > 0 && $processed >= $limit) {
+                    break;
+                }
+                $processed++;
+                $path    = (string) $row['file'];
+                $outfile = null;
+                debug_event('dropbox.catalog', 'Starting verify on ' . $path . ' (' . $row['id'] . ')', 5);
+                $this->reportProgress('verify', $processed, $total, $path, $skipped, $errors);
 
-                $res = $this->download($dropbox, $path, $filesize, $outfile);
-                if ($res) {
+                try {
+                    $meta = $dropbox->getMetadata($path);
+                } catch (Throwable $error) {
+                    $skipped++;
+                    debug_event('dropbox.catalog', 'SKIP missing file (not deleted): ' . $path . ' ' . $error->getMessage(), 3);
+                    $this->reportProgress('verify', $processed, $total, sprintf(T_('Skipped (missing in Dropbox): "%s"'), $row['title']), $skipped, $errors, true);
+                    continue;
+                }
+
+                $remoteSize = (int) $meta->getDataProperty('size');
+                $remoteHash = $meta->getDataProperty('content_hash');
+                $remoteHash = is_string($remoteHash) ? $remoteHash : null;
+                $stored     = $this->getFileIndex((int) $row['id']);
+                if (
+                    DropboxCatalogSync::fileUnchanged(
+                        $stored['content_hash'] ?? null,
+                        $remoteHash,
+                        (int) $row['size'],
+                        $remoteSize
+                    )
+                ) {
+                    $skipped++;
+                    $this->reportProgress('verify', $processed, $total, sprintf(T_('Unchanged: "%s"'), $row['title']), $skipped, $errors);
+                    if ($this->shouldPauseWebRun($started)) {
+                        $this->requestWebContinue('update_catalog');
+                        $this->reportProgress('verify', $processed, $total, T_('Paused; continuing'), $skipped, $errors, true);
+
+                        return $updated;
+                    }
+                    continue;
+                }
+
+                try {
+                    $outfile = $this->tempFilePath($path, (string) $meta->getName(), (int) $row['id']);
+                    $res     = $this->download($dropbox, $path, DropboxCatalogSync::TAG_READ_BYTES, $outfile);
+                    if (!$res || !is_file($outfile)) {
+                        $skipped++;
+                        debug_event('dropbox.catalog', 'SKIP download failed (not deleted): ' . $path, 3);
+                        $this->reportProgress('verify', $processed, $total, sprintf(T_('Skipped (download failed): "%s"'), $row['title']), $skipped, $errors, true);
+                        continue;
+                    }
+
                     debug_event('dropbox.catalog', 'updating song', 5);
-                    $song = new Song($row['id']);
-
+                    $song   = new Song($row['id']);
                     $vainfo = $utilityFactory->createVaInfo(
                         $outfile,
                         $this->get_gather_types('music'),
@@ -624,28 +756,69 @@ class Catalog_dropbox extends Catalog
                         (string) $this->sort_pattern,
                         (string) $this->rename_pattern
                     );
-                    $vainfo->forceSize((int)$filesize);
-                    $vainfo->gather_tags();
+                    $vainfo->forceSize($remoteSize);
+                    $this->runWithFileTimeout(
+                        $path,
+                        static function () use ($vainfo): void {
+                            $vainfo->gather_tags();
+                        }
+                    );
 
                     $key     = VaInfo::get_tag_type($vainfo->tags);
                     $results = VaInfo::clean_tag_info($vainfo->tags, $key, $outfile);
+                    if (
+                        $remoteSize > DropboxCatalogSync::TAG_READ_BYTES &&
+                        (empty($results['artist']) || empty($results['album']) || empty($results['title']))
+                    ) {
+                        if ($this->download($dropbox, $path, -1, $outfile)) {
+                            $vainfo = $utilityFactory->createVaInfo(
+                                $outfile,
+                                $this->get_gather_types('music'),
+                                '',
+                                '',
+                                (string) $this->sort_pattern,
+                                (string) $this->rename_pattern
+                            );
+                            $vainfo->forceSize($remoteSize);
+                            $vainfo->gather_tags();
+                            $key     = VaInfo::get_tag_type($vainfo->tags);
+                            $results = VaInfo::clean_tag_info($vainfo->tags, $key, $outfile);
+                        }
+                    }
                     // Must compare to original path, not temporary location.
                     $results['file'] = $path;
                     $info            = ($song->id) ? self::update_song_from_tags($results, $song) : [];
-                    if ($info['change']) {
-                        Ui::update_text('', sprintf(T_('Updated song: "%s"'), $row['title']));
+                    $this->storeFileIndex((int) $row['id'], $meta);
+                    if (!empty($info['change'])) {
                         $updated++;
-                    } else {
-                        Ui::update_text('', sprintf(T_('Song up to date: "%s"'), $row['title']));
+                        $interactor?->info(sprintf(T_('Updated song: "%s"'), $row['title']), true);
                     }
-                } else {
-                    debug_event('dropbox.catalog', 'removing song', 5);
-                    Ui::update_text('', sprintf(T_('Removing song: "%s"'), $row['title']));
-                    Dba::write('DELETE FROM `song` WHERE `id` = ?', [$row['id']]);
+                } catch (Throwable $error) {
+                    $errors++;
+                    debug_event('dropbox.catalog', 'SKIP verify error (not deleted): ' . $path . ' ' . $error->getMessage(), 3);
+                    $this->reportProgress('verify', $processed, $total, sprintf(T_('Skipped (error): "%s"'), $row['title']), $skipped, $errors, true);
+                } finally {
+                    if (is_string($outfile) && is_file($outfile)) {
+                        unlink($outfile);
+                    }
+                }
+
+                if ($this->shouldPauseWebRun($started) && $processed < $total && ($limit === 0 || $processed < $limit)) {
+                    $this->requestWebContinue('update_catalog');
+                    $this->reportProgress('verify', $processed, $total, T_('Paused; continuing'), $skipped, $errors, true);
+
+                    return $updated;
                 }
             }
 
-            $this->update_last_update($date);
+            $this->reportProgress('verify', $processed, $total, T_('Finished'), $skipped, $errors, true);
+            $interactor?->info(
+                sprintf(T_('Verify finished. Updated: %1$d  Skipped: %2$d  Errors: %3$d'), $updated, $skipped, $errors),
+                true
+            );
+            if ($limit === 0) {
+                $this->update_last_update($date);
+            }
         } catch (DropboxClientException $error) {
             AmpError::add('general', T_('Invalid "API key", "secret", or "access token": ' . $error->getMessage()));
         }
@@ -660,25 +833,47 @@ class Catalog_dropbox extends Catalog
      */
     public function clean_catalog_proc(?Interactor $interactor = null): int
     {
-        $dead    = 0;
-        $dropbox = $this->createDropbox();
+        $dead      = 0;
+        $processed = 0;
+        $errors    = 0;
+        $started   = time();
+        $dropbox   = $this->createDropbox();
+        $this->ensureFileIndexTable();
 
-        $sql        = 'SELECT `id`, `file` FROM `song` WHERE `catalog` = ?';
+        $count_sql  = 'SELECT COUNT(`id`) AS `total` FROM `song` WHERE `catalog` = ?';
+        $count_res  = Dba::read($count_sql, [$this->id]);
+        $count_row  = Dba::fetch_assoc($count_res);
+        $total      = (int) ($count_row['total'] ?? 0);
+        $sql        = 'SELECT `id`, `file` FROM `song` WHERE `catalog` = ? ORDER BY `id`';
         $db_results = Dba::read($sql, [$this->id]);
+        $this->reportProgress('clean', 0, $total, T_('Starting clean'), 0, 0, true);
+
         while ($row = Dba::fetch_assoc($db_results)) {
+            $processed++;
             debug_event('dropbox.catalog', 'Starting clean on ' . $row['file'] . ' (' . $row['id'] . ')', 5);
             $file = $row['file'];
+            $this->reportProgress('clean', $processed, $total, (string) $file, $dead, $errors);
             try {
-                $metadata = $dropbox->getMetadata($file, ["include_deleted" => true]);
+                $dropbox->getMetadata($file, ["include_deleted" => true]);
             } catch (DropboxClientException $error) {
                 if ($error->getCode() == 409) {
                     $dead++;
                     Dba::write('DELETE FROM `song` WHERE `id` = ?', [$row['id']]);
+                    Dba::write('DELETE FROM `catalog_dropbox_file` WHERE `song_id` = ?', [$row['id']]);
+                    $interactor?->info(sprintf(T_('Removing song: "%s"'), $file), true);
                 } else {
+                    $errors++;
                     AmpError::add('general', T_('API Error: cannot connect to Dropbox.'));
                 }
             }
+            if ($this->shouldPauseWebRun($started) && $processed < $total) {
+                $this->requestWebContinue('clean_catalog');
+                $this->reportProgress('clean', $processed, $total, T_('Paused; continuing'), $dead, $errors, true);
+
+                return $dead;
+            }
         }
+        $this->reportProgress('clean', $processed, $total, T_('Finished'), $dead, $errors, true);
         $this->update_last_clean();
 
         return $dead;
@@ -837,10 +1032,10 @@ class Catalog_dropbox extends Catalog
             foreach ($songs as $song) {
                 if ($song->isNew() === false && !empty($song->file)) {
                     $meta    = $dropbox->getMetadata($song->file);
-                    $outfile = Core::get_tmp_dir() . DIRECTORY_SEPARATOR . $meta->getName();
+                    $outfile = $this->tempFilePath((string) $song->file, (string) $meta->getName(), (int) $song->id);
 
                     // Download File
-                    $res = $this->download($dropbox, $song->file, 40960, $outfile);
+                    $res = $this->download($dropbox, $song->file, DropboxCatalogSync::TAG_READ_BYTES, $outfile);
                     if ($res) {
                         $sql = "UPDATE `song` SET `file` = ? WHERE `id` = ?";
                         Dba::write($sql, [$outfile, $song->id]);
@@ -851,6 +1046,9 @@ class Catalog_dropbox extends Catalog
                         if (Ui::check_ticker()) {
                             Ui::update_text('count_art_' . $this->id, $search_count);
                         }
+                    }
+                    if (is_file($outfile)) {
+                        unlink($outfile);
                     }
                 }
             }
@@ -960,6 +1158,198 @@ class Catalog_dropbox extends Catalog
     private static function isDropboxInvalidAccessToken(DropboxClientException $error): bool
     {
         return str_contains($error->getMessage(), 'invalid_access_token');
+    }
+
+    private function downloadPartial(string $path, int $maxlen, string $outfile): bool
+    {
+        try {
+            $token    = self::getDropboxAccessToken($this->apikey, $this->secret, $this->authtoken);
+            $response = self::createHttpClient()->post(
+                'https://content.dropboxapi.com/2/files/download',
+                [
+                    'headers' => [
+                        'Authorization' => 'Bearer ' . $token,
+                        'Dropbox-API-Arg' => json_encode(['path' => $path]) ?: '{"path":""}',
+                        'Range' => 'bytes=0-' . ($maxlen - 1),
+                    ],
+                    'sink' => $outfile,
+                    'http_errors' => false,
+                ]
+            );
+            $status = $response->getStatusCode();
+            if (($status === 200 || $status === 206) && is_file($outfile) && filesize($outfile) > 0) {
+                return true;
+            }
+            debug_event('dropbox.catalog', 'partial download failed (' . $status . '): ' . $path, 3);
+        } catch (Throwable $error) {
+            debug_event('dropbox.catalog', 'partial download error: ' . $error->getMessage(), 3);
+        }
+        if (is_file($outfile)) {
+            unlink($outfile);
+        }
+
+        return false;
+    }
+
+    private function tempFilePath(string $remotePath, string $name, int $songId = 0): string
+    {
+        $safe = preg_replace('/[^A-Za-z0-9._-]+/', '_', $name) ?: 'track';
+
+        return Core::get_tmp_dir() . DIRECTORY_SEPARATOR . 'dropbox-' . $this->id . '-' . $songId . '-' . md5($remotePath) . '-' . $safe;
+    }
+
+    private function ensureFileIndexTable(): void
+    {
+        static $ready = false;
+        if ($ready) {
+            return;
+        }
+
+        $collation = (AmpConfig::get('database_collation', 'utf8mb4_unicode_ci'));
+        $charset   = (AmpConfig::get('database_charset', 'utf8mb4'));
+        $engine    = (AmpConfig::get('database_engine', 'InnoDB'));
+        Dba::write(
+            "CREATE TABLE IF NOT EXISTS `catalog_dropbox_file` (`song_id` INT(11) UNSIGNED NOT NULL, `catalog_id` INT(11) NOT NULL, `content_hash` CHAR(64) COLLATE $collation NOT NULL, `server_modified` VARCHAR(32) COLLATE $collation DEFAULT NULL, `size` INT(11) UNSIGNED NOT NULL DEFAULT 0, PRIMARY KEY (`song_id`), KEY `catalog_id` (`catalog_id`)) ENGINE = $engine DEFAULT CHARSET=$charset COLLATE=$collation"
+        );
+        $ready = true;
+    }
+
+    /**
+     * @return array{content_hash?: string, size?: int}
+     */
+    private function getFileIndex(int $songId): array
+    {
+        $db_results = Dba::read('SELECT `content_hash`, `size` FROM `catalog_dropbox_file` WHERE `song_id` = ?', [$songId]);
+        $row        = Dba::fetch_assoc($db_results);
+        if (!is_array($row) || empty($row['content_hash'])) {
+            return [];
+        }
+
+        return $row;
+    }
+
+    private function storeFileIndex(int $songId, ModelInterface $meta): void
+    {
+        $hash = $meta->getDataProperty('content_hash');
+        if (!is_string($hash) || $hash === '') {
+            return;
+        }
+        $modified = $meta->getDataProperty('server_modified');
+        Dba::write(
+            'REPLACE INTO `catalog_dropbox_file` (`song_id`, `catalog_id`, `content_hash`, `server_modified`, `size`) VALUES (?, ?, ?, ?, ?)',
+            [
+                $songId,
+                $this->id,
+                $hash,
+                is_string($modified) ? $modified : null,
+                (int) $meta->getDataProperty('size'),
+            ]
+        );
+    }
+
+    private function shouldPauseWebRun(int $started): bool
+    {
+        if (defined('CLI') || defined('API')) {
+            return false;
+        }
+
+        return (time() - $started) >= DropboxCatalogSync::WEB_TIME_BUDGET;
+    }
+
+    private function requestWebContinue(string $action): void
+    {
+        if (!empty($GLOBALS['ampache_catalog_action']) && is_string($GLOBALS['ampache_catalog_action'])) {
+            $action = $GLOBALS['ampache_catalog_action'];
+        }
+        $catalogs = rawurlencode(json_encode([(int) $this->id]) ?: '[]');
+        $sseUrl   = AmpConfig::get_web_path() . '/server/sse.server.php?worker=catalog&action=' . rawurlencode($action) . '&catalogs=' . $catalogs;
+        if (defined('SSE_OUTPUT')) {
+            $GLOBALS['ampache_sse_continue_url'] = $sseUrl;
+
+            return;
+        }
+        if (!defined('CLI') && !defined('API')) {
+            $GLOBALS['ampache_web_continue'] = true;
+            $pageUrl                         = AmpConfig::get_web_path('/admin') . '/catalog.php?action=' . rawurlencode($action) . '&catalogs[]=' . (int) $this->id;
+            echo '<script>setTimeout(function(){ window.location = ' . json_encode($pageUrl) . '; }, 800);</script>';
+            echo '<p>' . T_('Paused to avoid a web timeout. Continuing...') . '</p>';
+            ob_flush();
+            flush();
+        }
+    }
+
+    private function reportProgress(
+        string $action,
+        int $done,
+        int $total,
+        string $current,
+        int $skipped,
+        int $errors,
+        bool $force = false
+    ): void {
+        static $last = 0;
+        $now         = time();
+        if (!$force && $now <= $last) {
+            return;
+        }
+        $last = $now;
+
+        $percent = ($total > 0) ? (int) floor(($done / $total) * 100) : 0;
+        $label   = $done . (($total > 0) ? ' / ' . $total . ' (' . $percent . '%)' : '');
+        $safe    = scrub_out($current);
+
+        if (defined('CLI')) {
+            echo sprintf("[%s] %s  skipped:%d  errors:%d  %s\n", $action, $label, $skipped, $errors, $current);
+
+            return;
+        }
+
+        $countId = match ($action) {
+            'add' => 'add_count_' . $this->id,
+            'clean' => 'clean_count_' . $this->id,
+            default => 'verify_count_' . $this->id,
+        };
+        $dirId = match ($action) {
+            'add' => 'add_dir_' . $this->id,
+            'clean' => 'clean_dir_' . $this->id,
+            default => 'verify_dir_' . $this->id,
+        };
+        $skipId = match ($action) {
+            'add' => 'add_skipped_' . $this->id,
+            default => 'verify_skipped_' . $this->id,
+        };
+        $errorId = match ($action) {
+            'add' => 'add_errors_' . $this->id,
+            'clean' => 'clean_errors_' . $this->id,
+            default => 'verify_errors_' . $this->id,
+        };
+
+        if (defined('SSE_OUTPUT')) {
+            $html = '<strong>' . scrub_out(ucfirst($action)) . '</strong>: ' . scrub_out($label)
+                . '<br />' . T_('Reading') . ': ' . $safe
+                . '<br />' . T_('Skipped') . ': ' . $skipped
+                . '<br />' . T_('Errors') . ': ' . $errors;
+            $js = '(function(){var box=document.getElementById("dropbox-catalog-progress");'
+                . 'if(!box){box=document.createElement("div");box.id="dropbox-catalog-progress";'
+                . 'box.style.cssText="margin:1em 0;padding:0.75em 1em;border:1px solid #888;background:rgba(0,0,0,0.04);";'
+                . 'var guts=document.getElementById("guts");if(guts){guts.appendChild(box);}}'
+                . 'box.innerHTML=' . json_encode($html) . ';})()';
+            static $update_id = 1;
+            echo 'id: ' . $update_id . "\n";
+            echo 'data: ' . $js . "\n\n";
+            ob_flush();
+            flush();
+            $update_id++;
+
+            return;
+        }
+
+        Ui::update_text($countId, $label);
+        Ui::update_text($dirId, $safe);
+        if ($action !== 'clean') {
+            Ui::update_text($skipId, (string) $skipped);
+        }
+        Ui::update_text($errorId, (string) $errors);
     }
 
     private function runWithFileTimeout(string $path, callable $callback): void
