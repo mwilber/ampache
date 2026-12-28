@@ -102,6 +102,12 @@ final class SseApiApplication implements ApiApplicationInterface
                     echo "data: stop_sse_worker()\n\n";
                     ob_flush();
                     flush();
+
+                    if (!empty($GLOBALS['ampache_sse_continue_url']) && is_string($GLOBALS['ampache_sse_continue_url'])) {
+                        echo 'data: setTimeout(function(){ sse_worker(' . json_encode($GLOBALS['ampache_sse_continue_url']) . '); }, 400)' . "\n\n";
+                        ob_flush();
+                        flush();
+                    }
                 } else {
                     echo AmpError::display('general');
                 }

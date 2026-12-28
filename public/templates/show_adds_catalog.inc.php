@@ -32,4 +32,6 @@ printf(T_('Starting New Media Search on "%s" Catalog'), "<strong>[ $this->name ]
 echo "<br />\n";
 echo T_('Found') . ': <span id="add_count_' . $this->id . '">' . T_('None') . '</span><br />';
 echo T_('Reading') . ':<span id="add_dir_' . $this->id . '"></span><br />';
+echo T_('Skipped') . ': <span id="add_skipped_' . $this->id . '">0</span><br />';
+echo T_('Errors') . ': <span id="add_errors_' . $this->id . '">0</span><br />';
 Ui::show_box_bottom();

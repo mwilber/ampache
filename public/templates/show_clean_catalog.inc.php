@@ -32,4 +32,5 @@ printf(T_('Cleaning the "%s" Catalog'), "<strong>[ $this->name ]</strong>");
 echo "...<br />";
 echo T_('Checking') . ': <span id="clean_count_' . $this->id . '"></span><br />';
 echo T_('Reading') . ': <span id="clean_dir_' . $this->id . '"></span><br />';
+echo T_('Errors') . ': <span id="clean_errors_' . $this->id . '">0</span><br />';
 Ui::show_box_bottom();
